@@ -974,7 +974,15 @@ async fn api_vault_setup(
     ) {
         Ok(()) => {
             state.cache_worker_token(&secret.worker_pat_or_app_token);
-            drop(secret);
+            // Best-effort: backfill missing Deploy Keys while the Admin Vault is still unlocked.
+            // `AdminSecret` is not `Clone`, so move `secret` (and an Arc of the state) into a
+            // blocking task where it is zeroized on drop.
+            let state_bg = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::github::backfill_missing_deploy_keys(&state_bg.base_dir, &state_bg.store, &secret);
+                drop(secret);
+            })
+            .await;
             state.store.add_audit(
                 "system",
                 "human-owner",
@@ -1558,8 +1566,15 @@ async fn api_approve_batch(
         }
     }
 
-    // `secret` is dropped right here at the end of scope -> `ZeroizeOnDrop` wipes the Admin PAT from RAM!
-    drop(secret);
+    // Best-effort: backfill missing Deploy Keys while the Admin Vault is still unlocked.
+    // `AdminSecret` is not `Clone`, so move `secret` (and an Arc of the state) into a blocking
+    // task where it is zeroized on drop right here at the end of the batch!
+    let state_bg = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::github::backfill_missing_deploy_keys(&state_bg.base_dir, &state_bg.store, &secret);
+        drop(secret);
+    })
+    .await;
 
     Json(serde_json::json!({
         "ok": true,
@@ -1619,7 +1634,14 @@ async fn api_github_repos(
     state.cache_worker_token(&secret.worker_pat_or_app_token);
 
     let res = crate::github::list_github_repos_api(&secret, &state.store).await;
-    drop(secret);
+    // Best-effort: backfill missing Deploy Keys while the Admin Vault is still unlocked
+    // (`AdminSecret` is not `Clone`, so move it into a blocking task and drop it there).
+    let state_bg = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::github::backfill_missing_deploy_keys(&state_bg.base_dir, &state_bg.store, &secret);
+        drop(secret);
+    })
+    .await;
 
     match res {
         Ok(repos) => Json(serde_json::json!({ "ok": true, "repos": repos })).into_response(),

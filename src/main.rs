@@ -689,6 +689,8 @@ async fn main() -> Result<()> {
                     Err(e) => println!("❌ #{}: Error: {}", item.id, e),
                 }
             }
+            // Best-effort: backfill missing Deploy Keys while the Admin Vault is unlocked
+            crate::github::backfill_missing_deploy_keys(&base_dir, &store, &secret);
             drop(secret);
             println!("🔒 Lote completado y llave Admin borrada de la RAM (ZeroizeOnDrop).");
         }

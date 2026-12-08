@@ -227,9 +227,11 @@ pub async fn initialize_managed_repository(
     let clean_name_buf = validate_repo_name(repo_name)?;
     let clean_name = clean_name_buf.as_str();
 
-    // 1. Create the bare staging repository inside ~/.gitolorin/staging/<name>.git
+    // 1. Create (or repair) the bare staging repository inside ~/.gitolorin/staging/<name>.git.
+    // A directory without `HEAD` is an incomplete/partially-initialized bare repo: it must be
+    // repaired instead of being trusted as-is.
     let bare_path = store.staging_dir.join(format!("{}.git", clean_name));
-    if !bare_path.is_dir() {
+    if !bare_path.join("HEAD").is_file() {
         fs::create_dir_all(&bare_path)?;
         let st = Command::new("git")
             .args(["init", "--bare", "-b", "main"])
@@ -239,14 +241,15 @@ pub async fn initialize_managed_repository(
         if !st.success() {
             return Err(anyhow!("Error ejecutando git init --bare"));
         }
-        // Enable http.receivepack so Git Smart HTTP clients can push to this bare repo
-        let _ = Command::new("git")
-            .arg("--git-dir")
-            .arg(&bare_path)
-            .args(["config", "http.receivepack", "true"])
-            .status();
-        install_staging_pre_receive_hook(&bare_path)?;
     }
+    // Always enable http.receivepack and (re)install the guard hook so incomplete or
+    // partially-initialized bare directories are repaired cleanly on every init.
+    let _ = Command::new("git")
+        .arg("--git-dir")
+        .arg(&bare_path)
+        .args(["config", "http.receivepack", "true"])
+        .status();
+    install_staging_pre_receive_hook(&bare_path)?;
 
     // 2. Generate unique per-project proxy token
     let existing_repo = store.get_repo(clean_name);
@@ -261,6 +264,14 @@ pub async fn initialize_managed_repository(
 
     // 3. Prepare the working directory
     fs::create_dir_all(workspace_dir)?;
+    // Detect whether this workspace is an existing local repository with commits.
+    // Must be probed BEFORE creating any files or commits so we never clobber it.
+    let had_existing_commits = Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(workspace_dir)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     let dot_git = workspace_dir.join(".git");
     if !dot_git.exists() {
         let _ = Command::new("git")
@@ -329,27 +340,26 @@ pub async fn initialize_managed_repository(
             }
         }
     }
+    // Always inject AGENTS.md (it only updates the `GITOLORIN-MANAGED` block)
     inject_agents_md(workspace_dir, clean_name, vcs_mode, &clean_proxy_url)?;
-    let _ = crate::templates::apply_template(
-        base_dir,
-        template_id,
-        workspace_dir,
-        clean_name,
-        display_name,
-        owner,
-        license,
-    );
-    crate::templates::write_license_file(workspace_dir, license, owner)?;
+    // Never overwrite the files of an existing repository: templates and license are
+    // only applied to brand-new repos, so adopting an existing one stays non-destructive.
+    if !had_existing_commits {
+        let _ = crate::templates::apply_template(
+            base_dir,
+            template_id,
+            workspace_dir,
+            clean_name,
+            display_name,
+            owner,
+            license,
+        );
+        crate::templates::write_license_file(workspace_dir, license, owner)?;
+    }
 
-    // 5. Create initial commit on `main` if the repo has no commits yet, and push it to bare staging with admin override
-    let has_head = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(workspace_dir)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if !has_head {
+    // 5. Seed the bare staging repository directly from the workspace.
+    if !had_existing_commits {
+        // Create initial commit on `main` and push it with admin override
         let _ = Command::new("git")
             .args(["add", "-A"])
             .current_dir(workspace_dir)
@@ -358,16 +368,35 @@ pub async fn initialize_managed_repository(
             .args(["commit", "-m", "chore: initialize repository with gitOlorin guardrails"])
             .current_dir(workspace_dir)
             .status();
+        let _ = Command::new("git")
+            .env("GITOLORIN_ADMIN_OVERRIDE", "1")
+            .args(["push", &bare_path.to_string_lossy(), "HEAD:refs/heads/main"])
+            .current_dir(workspace_dir)
+            .status();
+    } else {
+        // Existing repository: never push `HEAD` blindly; only seed `main` into bare
+        // staging when the workspace actually has a `main` branch.
+        let has_main = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/main"])
+            .current_dir(workspace_dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_main {
+            let _ = Command::new("git")
+                .env("GITOLORIN_ADMIN_OVERRIDE", "1")
+                .args([
+                    "push",
+                    &bare_path.to_string_lossy(),
+                    "refs/heads/main:refs/heads/main",
+                ])
+                .current_dir(workspace_dir)
+                .status();
+        }
     }
 
-    // Seed bare staging repo directly from workspace main
-    let _ = Command::new("git")
-        .env("GITOLORIN_ADMIN_OVERRIDE", "1")
-        .args(["push", &bare_path.to_string_lossy(), "HEAD:refs/heads/main"])
-        .current_dir(workspace_dir)
-        .status();
-
-    // Switch workspace to a safe working branch (`feat/initial`) so the agent is not sitting on `main`
+    // Switch workspace to a safe working branch (`feat/initial`) so the agent is not sitting on `main`.
+    // Never touch jj-managed workspaces, and never move a branch that is already something else.
     let current_branch = Command::new("git")
         .args(["symbolic-ref", "--short", "HEAD"])
         .current_dir(workspace_dir)
@@ -375,7 +404,9 @@ pub async fn initialize_managed_repository(
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "main".to_string());
-    if current_branch == "main" || current_branch == "master" || current_branch.is_empty() {
+    if !workspace_dir.join(".jj").is_dir()
+        && (current_branch == "main" || current_branch == "master" || current_branch.is_empty())
+    {
         let _ = Command::new("git")
             .args(["checkout", "-B", "feat/initial"])
             .current_dir(workspace_dir)
@@ -396,16 +427,9 @@ pub async fn initialize_managed_repository(
     };
 
     if let Some(secret) = admin_secret {
-        let gh_url = create_github_repo_api(secret, clean_name, &effective_desc, private).await?;
-        sync_bare_branch_to_github(
-            &bare_path,
-            &secret.github_username,
-            clean_name,
-            &secret.admin_pat,
-            "main",
-        )?;
-        // Best-effort: provision a per-repo read-only SSH Deploy Key so the proxy can
-        // automatically `git fetch` upstream from GitHub. Never aborts repo creation.
+        let gh_res = create_github_repo_api(secret, clean_name, &effective_desc, private).await?;
+        // Always provision a per-repo read-only SSH Deploy Key (best-effort) so the proxy can
+        // automatically `git fetch` upstream from GitHub. Never aborts repo init/adoption.
         let dk_base_dir = store.staging_dir.parent().unwrap_or(&store.staging_dir);
         match ensure_readonly_deploy_key(dk_base_dir, secret, &secret.github_username, clean_name) {
             Ok(kp) => store.add_audit(
@@ -431,19 +455,76 @@ pub async fn initialize_managed_repository(
             ),
         }
         github_synced = true;
-        github_url = Some(gh_url.clone());
-        mode = "github_live".to_string();
-        message = format!(
-            "✅ Repositorio '{}' creado en GitHub ({}) y configurado con proxy gitOlorin ({}).",
-            clean_name, gh_url, vcs_mode
-        );
-        store.add_audit(
-            clean_name,
-            "human-admin",
-            "repo_create_github",
-            true,
-            &message,
-        );
+        github_url = Some(gh_res.html_url.clone());
+        if gh_res.already_existed {
+            // The repo already existed on GitHub: adopt it without pushing anything.
+            // Best-effort fetch the real upstream `main` and branches into bare staging.
+            let fetch_ok = matches!(
+                sync_bare_repo_from_github(
+                    &bare_path,
+                    dk_base_dir,
+                    &secret.github_username,
+                    clean_name,
+                    private,
+                    None
+                ),
+                Ok(true)
+            );
+            if !fetch_ok {
+                let remote_url =
+                    format!("https://github.com/{}/{}.git", secret.github_username, clean_name);
+                if let Err(e) = fetch_bare_repo_from_remote(
+                    &bare_path,
+                    &remote_url,
+                    None,
+                    Some(&secret.admin_pat),
+                ) {
+                    // Fetch is best-effort: record the failure but never abort adoption.
+                    store.add_audit(
+                        clean_name,
+                        "human-admin",
+                        "github_upstream_fetch",
+                        false,
+                        &format!(
+                            "⚠️ No se pudo sincronizar el upstream de GitHub al staging local (usa `gitolorin sync` más tarde): {}",
+                            e
+                        ),
+                    );
+                }
+            }
+            mode = "github_adopted".to_string();
+            message = format!(
+                "✅ Repositorio existente '{}' adoptado y vinculado a GitHub ({}) con Deploy Key de solo lectura: staging sincronizado con el upstream vía fetch (sin push).",
+                clean_name, gh_res.html_url
+            );
+            store.add_audit(
+                clean_name,
+                "human-admin",
+                "repo_adopt_github",
+                true,
+                &message,
+            );
+        } else {
+            sync_bare_branch_to_github(
+                &bare_path,
+                &secret.github_username,
+                clean_name,
+                &secret.admin_pat,
+                "main",
+            )?;
+            mode = "github_live".to_string();
+            message = format!(
+                "✅ Repositorio '{}' creado en GitHub ({}) y configurado con proxy gitOlorin ({}).",
+                clean_name, gh_res.html_url, vcs_mode
+            );
+            store.add_audit(
+                clean_name,
+                "human-admin",
+                "repo_create_github",
+                true,
+                &message,
+            );
+        }
     } else if local_only || existing_repo.as_ref().map(|r| r.github_synced).unwrap_or(false) {
         if let Some(ref prev) = existing_repo {
             github_synced = prev.github_synced;
@@ -557,18 +638,81 @@ pub async fn initialize_managed_repository(
     })
 }
 
-/// Calls GitHub REST API `POST /user/repos` using the temporarily unlocked Admin PAT
+/// Result of creating (or adopting) a repository on GitHub.
+/// `already_existed == true` means GitHub reported the repo name as already taken
+/// and we adopted the existing repository instead of creating a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateOrAdoptRepo {
+    pub html_url: String,
+    pub already_existed: bool,
+}
+
+/// Pure helper: parses the JSON response of `POST /user/repos`.
+/// Handles both successful creation (`html_url` present) and GitHub 422 adoption
+/// detection (the `errors[]` array contains "name already exists").
+pub fn parse_github_create_repo_response(
+    resp_bytes: &[u8],
+    owner: &str,
+    repo_name: &str,
+    admin_pat: &str,
+) -> Result<CreateOrAdoptRepo> {
+    let body: serde_json::Value = serde_json::from_slice(resp_bytes).unwrap_or_default();
+
+    if let Some(html_url) = body.get("html_url").and_then(|v| v.as_str()) {
+        return Ok(CreateOrAdoptRepo {
+            html_url: html_url.to_string(),
+            already_existed: false,
+        });
+    }
+
+    let mut combined = String::new();
+    if let Some(msg) = body.get("message").and_then(|m| m.as_str()) {
+        combined.push_str(msg);
+    }
+    if let Some(errors) = body.get("errors").and_then(|e| e.as_array()) {
+        for err in errors {
+            combined.push(' ');
+            combined.push_str(&err.to_string());
+        }
+    }
+
+    if combined.to_lowercase().contains("name already exists") {
+        return Ok(CreateOrAdoptRepo {
+            html_url: format!("https://github.com/{}/{}", owner, repo_name),
+            already_existed: true,
+        });
+    }
+
+    let trimmed = combined.trim();
+    let detail = if trimmed.is_empty() {
+        "Error desconocido de GitHub API"
+    } else {
+        trimmed
+    };
+
+    Err(anyhow!(
+        "GitHub API rechazó la creación del repo: {}",
+        redact_secret(detail, admin_pat)
+    ))
+}
+
+/// Calls GitHub REST API `POST /user/repos` using the temporarily unlocked Admin PAT.
+/// Returns the resulting [`CreateOrAdoptRepo`]: either a freshly created repository or an
+/// already-existing one that we adopt (`already_existed == true`).
 pub async fn create_github_repo_api(
     secret: &AdminSecret,
     repo_name: &str,
     description: &str,
     private: bool,
-) -> Result<String> {
+) -> Result<CreateOrAdoptRepo> {
     if secret.admin_pat.trim().starts_with("demo_") || secret.admin_pat.trim() == "local_only" {
-        return Ok(format!(
-            "https://github.com/{}/{}.git (Modo Demo/Local)",
-            secret.github_username, repo_name
-        ));
+        return Ok(CreateOrAdoptRepo {
+            html_url: format!(
+                "https://github.com/{}/{}.git (Modo Demo/Local)",
+                secret.github_username, repo_name
+            ),
+            already_existed: false,
+        });
     }
 
     let desc_val = if description.trim().is_empty() {
@@ -592,27 +736,12 @@ pub async fn create_github_repo_api(
         Some(&payload),
     )?;
 
-    let body: serde_json::Value = serde_json::from_slice(&stdout).unwrap_or_default();
-
-    if let Some(html_url) = body.get("html_url").and_then(|v| v.as_str()) {
-        return Ok(html_url.to_string());
-    }
-
-    let err_msg = body
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Error desconocido de GitHub API");
-    if err_msg.to_lowercase().contains("name already exists") {
-        return Ok(format!(
-            "https://github.com/{}/{}",
-            secret.github_username, repo_name
-        ));
-    }
-
-    Err(anyhow!(
-        "GitHub API rechazó la creación del repo: {}",
-        redact_secret(err_msg, &secret.admin_pat)
-    ))
+    parse_github_create_repo_response(
+        &stdout,
+        &secret.github_username,
+        repo_name,
+        &secret.admin_pat,
+    )
 }
 
 /// Pushes a specific branch from our local bare staging repository to GitHub using GIT_CONFIG_*
@@ -777,6 +906,75 @@ pub fn ensure_readonly_deploy_key(
     ))
 }
 
+/// Best-effort backfill of missing per-repo read-only Deploy Keys, run automatically
+/// whenever the Admin Vault is unlocked in RAM. Repos that already have their local
+/// keypair are skipped in O(1) without any network/API calls; missing ones are
+/// provisioned via [`ensure_readonly_deploy_key`] and recorded in the audit log.
+/// Returns the number of Deploy Keys successfully backfilled.
+pub fn backfill_missing_deploy_keys(
+    base_dir: &Path,
+    store: &StateStore,
+    secret: &AdminSecret,
+) -> usize {
+    let mut backfilled = 0usize;
+    let db = store.snapshot();
+    for r in db.repos.values() {
+        if !r.github_synced {
+            continue;
+        }
+        let key_path = match deploy_key_path(base_dir, &r.name) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+        // Fast path: both halves of the keypair already exist -> nothing to do, no API calls.
+        if key_path.is_file() && pub_path.is_file() {
+            continue;
+        }
+        let owner = extract_github_owner_repo(r.github_url.as_deref().unwrap_or(""))
+            .ok()
+            .map(|(o, _)| o)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if !r.owner.trim().is_empty() {
+                    Some(r.owner.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| secret.github_username.clone());
+        match ensure_readonly_deploy_key(base_dir, secret, &owner, &r.name) {
+            Ok(kp) => {
+                store.add_audit(
+                    &r.name,
+                    "system",
+                    "deploy_key_backfilled",
+                    true,
+                    &format!(
+                        "Deploy Key de solo lectura '{}' aprovisionada automáticamente al desbloquear la bóveda ({}).",
+                        r.name,
+                        kp.display()
+                    ),
+                );
+                backfilled += 1;
+            }
+            Err(e) => {
+                store.add_audit(
+                    &r.name,
+                    "system",
+                    "deploy_key_backfilled",
+                    false,
+                    &format!(
+                        "⚠️ No se pudo aprovisionar automáticamente la Deploy Key de solo lectura para '{}': {}",
+                        r.name, e
+                    ),
+                );
+            }
+        }
+    }
+    backfilled
+}
+
 /// Builds a hardened `GIT_SSH_COMMAND` string pinned to a specific Deploy Key path.
 pub fn build_deploy_key_ssh_command(key_path: &Path) -> Result<String> {
     let norm = key_path.to_string_lossy().replace('\\', "/");
@@ -916,31 +1114,35 @@ pub async fn execute_approved_queue_item(
 
     match item.kind {
         QueueItemKind::CreateRepo => {
-            let gh_url = create_github_repo_api(secret, &item.repo_name, &repo.display_name, item.private_repo).await?;
-            // Sync all existing branches from local bare staging to GitHub
-            if !secret.admin_pat.trim().starts_with("demo_") && secret.admin_pat.trim() != "local_only" {
-                let remote_url = format!(
-                    "https://github.com/{}/{}.git",
-                    secret.github_username, item.repo_name
-                );
-                validate_github_https_url(&remote_url)?;
-                let push_out = run_git_with_github_auth(
-                    Some(&bare_path),
-                    None,
-                    &["push", "--all", "--", &remote_url],
-                    &secret.admin_pat,
-                )?;
-                if !push_out.status.success() {
-                    let stderr = String::from_utf8_lossy(&push_out.stderr);
-                    return Err(anyhow!(
-                        "Repo creado en GitHub, pero falló la sincronización de ramas: {}",
-                        redact_secret(stderr.trim(), &secret.admin_pat)
-                    ));
+            let gh_res = create_github_repo_api(secret, &item.repo_name, &repo.display_name, item.private_repo).await?;
+            let dk_base_dir = store.staging_dir.parent().unwrap_or(&store.staging_dir);
+            // Sync all existing branches from local bare staging to GitHub only when a NEW
+            // repo was created; an existing repo is adopted via upstream fetch instead.
+            if !gh_res.already_existed {
+                // Sync all existing branches from local bare staging to GitHub
+                if !secret.admin_pat.trim().starts_with("demo_") && secret.admin_pat.trim() != "local_only" {
+                    let remote_url = format!(
+                        "https://github.com/{}/{}.git",
+                        secret.github_username, item.repo_name
+                    );
+                    validate_github_https_url(&remote_url)?;
+                    let push_out = run_git_with_github_auth(
+                        Some(&bare_path),
+                        None,
+                        &["push", "--all", "--", &remote_url],
+                        &secret.admin_pat,
+                    )?;
+                    if !push_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&push_out.stderr);
+                        return Err(anyhow!(
+                            "Repo creado en GitHub, pero falló la sincronización de ramas: {}",
+                            redact_secret(stderr.trim(), &secret.admin_pat)
+                        ));
+                    }
                 }
             }
-            store.mark_repo_synced(&item.repo_name, gh_url.clone())?;
-            // Best-effort: provision a per-repo read-only SSH Deploy Key for automatic upstream fetch
-            let dk_base_dir = store.staging_dir.parent().unwrap_or(&store.staging_dir);
+            store.mark_repo_synced(&item.repo_name, gh_res.html_url.clone())?;
+            // Always (best-effort) provision a per-repo read-only SSH Deploy Key for automatic upstream fetch
             match ensure_readonly_deploy_key(dk_base_dir, secret, &secret.github_username, &item.repo_name) {
                 Ok(kp) => store.add_audit(
                     &item.repo_name,
@@ -968,7 +1170,51 @@ pub async fn execute_approved_queue_item(
             if item.kind == QueueItemKind::ProtectedBranchPush {
                 cleanup_parked_ref(&bare_path, &item.source_branch);
             }
-            let msg = format!("Repo '{}' creado en GitHub ({}) y todas las ramas sincronizadas.", item.repo_name, gh_url);
+            if gh_res.already_existed {
+                // Existing repo adopted: best-effort fetch the real upstream `main` and
+                // branches into bare staging (never pushes, never aborts on failure).
+                let fetch_ok = matches!(
+                    sync_bare_repo_from_github(
+                        &bare_path,
+                        dk_base_dir,
+                        &secret.github_username,
+                        &item.repo_name,
+                        item.private_repo,
+                        None
+                    ),
+                    Ok(true)
+                );
+                if !fetch_ok {
+                    let remote_url = format!(
+                        "https://github.com/{}/{}.git",
+                        secret.github_username, item.repo_name
+                    );
+                    if let Err(e) = fetch_bare_repo_from_remote(
+                        &bare_path,
+                        &remote_url,
+                        None,
+                        Some(&secret.admin_pat),
+                    ) {
+                        store.add_audit(
+                            &item.repo_name,
+                            "human-biometric",
+                            "github_upstream_fetch",
+                            false,
+                            &format!(
+                                "⚠️ No se pudo sincronizar el upstream de GitHub al staging local (usa `gitolorin sync` más tarde): {}",
+                                e
+                            ),
+                        );
+                    }
+                }
+                let msg = format!(
+                    "Repositorio existente '{}' adoptado y vinculado a GitHub ({}) con Deploy Key de solo lectura (staging sincronizado vía fetch, sin push).",
+                    item.repo_name, gh_res.html_url
+                );
+                store.add_audit(&item.repo_name, "human-biometric", "approve_create_repo", true, &msg);
+                return Ok(msg);
+            }
+            let msg = format!("Repo '{}' creado en GitHub ({}) y todas las ramas sincronizadas.", item.repo_name, gh_res.html_url);
             store.add_audit(&item.repo_name, "human-biometric", "approve_create_repo", true, &msg);
             Ok(msg)
         }
@@ -1320,26 +1566,51 @@ pub async fn clone_github_repo(
         ));
     }
 
-    // Create or reuse bare staging repo in ~/.gitolorin/staging/<name>.git
+    // Create (or repair) bare staging repo in ~/.gitolorin/staging/<name>.git.
+    // A directory without `HEAD` is an incomplete bare repo and must be repaired, not trusted.
     let bare_path = store.staging_dir.join(format!("{}.git", clean_name));
-    if !bare_path.is_dir() {
-        fs::create_dir_all(&bare_path)?;
-        let st = Command::new("git")
-            .args(["clone", "--bare"])
-            .arg(&workspace_dir)
-            .arg(&bare_path)
-            .status()
-            .context("Creando espejo bare de staging")?;
-        if !st.success() {
-            return Err(anyhow!("Error creando repositorio bare de staging"));
+    if !bare_path.join("HEAD").is_file() {
+        if !bare_path.is_dir() {
+            fs::create_dir_all(&bare_path)?;
+            let st = Command::new("git")
+                .args(["clone", "--bare"])
+                .arg(&workspace_dir)
+                .arg(&bare_path)
+                .status()
+                .context("Creando espejo bare de staging")?;
+            if !st.success() {
+                return Err(anyhow!("Error creando repositorio bare de staging"));
+            }
+        } else {
+            // Repair an existing incomplete (HEAD-less) bare directory in place and
+            // re-seed its refs from the freshly cloned workspace.
+            let st = Command::new("git")
+                .args(["init", "--bare", "-b", "main"])
+                .arg(&bare_path)
+                .status()
+                .context("Reparando repositorio bare de staging incompleto")?;
+            if !st.success() {
+                return Err(anyhow!("Error reparando repositorio bare de staging"));
+            }
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare_path)
+                .args([
+                    "fetch",
+                    &workspace_dir.to_string_lossy(),
+                    "refs/heads/*:refs/heads/*",
+                ])
+                .status();
         }
-        let _ = Command::new("git")
-            .arg("--git-dir")
-            .arg(&bare_path)
-            .args(["config", "http.receivepack", "true"])
-            .status();
-        install_staging_pre_receive_hook(&bare_path)?;
     }
+    // Always ensure http.receivepack and the guard hook so partially-initialized
+    // bare directories are repaired cleanly on every clone.
+    let _ = Command::new("git")
+        .arg("--git-dir")
+        .arg(&bare_path)
+        .args(["config", "http.receivepack", "true"])
+        .status();
+    install_staging_pre_receive_hook(&bare_path)?;
 
     let project_token = store
         .get_repo(&clean_name)
@@ -1631,6 +1902,114 @@ mod tests {
             None,
         );
         assert_eq!(parked, sha1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_github_create_repo_response_handles_errors_array_already_exists() {
+        // Real GitHub 422 payload when the repository name is already taken by the account:
+        // the "name already exists" signal lives inside the `errors[]` array, not `message`.
+        let exists_payload = br#"{"message":"Repository creation failed.","errors":[{"resource":"Repository","code":"custom","field":"name","message":"name already exists on this account"}]}"#;
+        let adopted =
+            parse_github_create_repo_response(exists_payload, "owner", "repo", "ghp_test").unwrap();
+        assert_eq!(
+            adopted,
+            CreateOrAdoptRepo {
+                html_url: "https://github.com/owner/repo".to_string(),
+                already_existed: true,
+            }
+        );
+
+        // A successful creation payload carries `html_url` and is never an adoption.
+        let created_payload =
+            br#"{"html_url":"https://github.com/owner/repo","name":"repo","private":true}"#;
+        let created =
+            parse_github_create_repo_response(created_payload, "owner", "repo", "ghp_test").unwrap();
+        assert_eq!(
+            created,
+            CreateOrAdoptRepo {
+                html_url: "https://github.com/owner/repo".to_string(),
+                already_existed: false,
+            }
+        );
+
+        // A genuine API error must return Err with the Admin PAT redacted from the detail.
+        let err_payload =
+            br#"{"message":"Validation failed for token ghp_test"}"#;
+        let err = parse_github_create_repo_response(err_payload, "owner", "repo", "ghp_test")
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("GitHub API rechazó la creación del repo"));
+        assert!(!err_msg.contains("ghp_test"));
+        assert!(err_msg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn test_init_repairs_incomplete_bare_staging_and_preserves_existing_jj_repo() {
+        let base = temp_test_dir("init_repair");
+        let store = StateStore::new(base.clone()).unwrap();
+        let bare_path = store.staging_dir.join("existing-repo.git");
+
+        // Incomplete bare staging directory: has objects/ and refs/, but no HEAD.
+        fs::create_dir_all(bare_path.join("objects")).unwrap();
+        fs::create_dir_all(bare_path.join("refs")).unwrap();
+        assert!(!bare_path.join("HEAD").is_file());
+
+        // Existing workspace with a real git commit plus a `.jj` marker directory.
+        let workspace = base.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let ws_s = workspace.to_string_lossy().to_string();
+        run_git(&["init", "-b", "main", &ws_s], None);
+        fs::write(workspace.join("README.md"), "existing project").unwrap();
+        run_git(&["add", "-A"], Some(&workspace));
+        run_git(&["commit", "-m", "existing commit"], Some(&workspace));
+        fs::create_dir_all(workspace.join(".jj")).unwrap();
+
+        let res = initialize_managed_repository(
+            &base,
+            &store,
+            "existing-repo",
+            "Existing Repo",
+            "empty",
+            "MIT",
+            "octocat",
+            &workspace,
+            true,
+            "git",
+            9418,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.mode, "local_only");
+
+        // The incomplete bare directory must be repaired: HEAD + guard hook present.
+        assert!(bare_path.join("HEAD").is_file());
+        assert!(bare_path.join("hooks/pre-receive").is_file());
+
+        // The existing workspace must not gain template/license files.
+        assert!(!workspace.join("LICENSE").exists());
+
+        // The jj-managed workspace must not be moved to `feat/initial`.
+        let head_branch = run_git(&["symbolic-ref", "--short", "HEAD"], Some(&workspace));
+        assert_eq!(head_branch, "main");
+        let has_feat_initial = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/feat/initial"])
+            .current_dir(&workspace)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(!has_feat_initial);
+
+        // The existing main commit was seeded into the repaired bare staging repo.
+        let ws_main = run_git(&["rev-parse", "refs/heads/main"], Some(&workspace));
+        let st_main = run_git(
+            &["--git-dir", &bare_path.to_string_lossy(), "rev-parse", "refs/heads/main"],
+            None,
+        );
+        assert_eq!(ws_main, st_main);
 
         let _ = fs::remove_dir_all(&base);
     }
