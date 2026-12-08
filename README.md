@@ -20,7 +20,9 @@ When working with AI coding agents (Claude Code, Antigravity, Cursor, Codex, Aid
 `gitOlorin` is a portable, single-binary Rust application (API server, Git Smart HTTP proxy, embedded Web UI, and native System Tray) that acts as the **single bastion between your AI agents and GitHub**:
 
 1. **Dual-Credential Model & Biometric Vault (`AES-256-GCM` + `Argon2id` + `Zeroize`):**
-   - **Worker Credential (Low Privilege — Optional):** Encrypted inside the Admin Vault (never stored in plaintext on disk) and cached strictly in RAM while the server runs for clean *fast-forward* pushes to secondary feature branches (`feat/*`, `agent/*`).
+   - **Worker Credential (Low Privilege — Optional):** Encrypted inside the Admin Vault (never stored in plaintext on disk) and cached strictly in RAM while the server runs. Covers *reads* plus clean *fast-forward* pushes to secondary feature branches (`feat/*`, `agent/*`).
+   - **Per-Repo Read-Only Deploy Keys:** On `init` / `CreateRepo` approval / `clone`, `gitOlorin` automatically generates a dedicated `read_only: true` SSH Deploy Key (`~/.gitolorin/keys/<repo>.ed25519`, `0600`) and registers it on GitHub, enabling automatic upstream `git fetch` / `git pull` from startup — even for private repos — while agents can never write to GitHub with it.
+   - **Retroactive Provisioning:** For repositories created before Deploy Key automation, run `gitolorin sync-keys --bio` to generate and register read-only Deploy Keys for all existing GitHub-synced repos.
    - **Admin Vault (High Privilege):** Stored encrypted in `~/.gitolorin/admin.vault` (`0600`). **Never decrypted in RAM while agents work.** The optional OS biometric unseal key is isolated outside the user's writable directory (Linux root-only `/etc/gitolorin/` via Polkit `pkexec`, macOS Keychain, Windows DPAPI) so local processes cannot unwrap it without OS authentication, and `AdminSecret` is wiped from memory immediately via `Zeroize`.
    - **API & Transport Hardening:** Web UI API endpoints enforce `Host` allowlisting, `Origin` / `Sec-Fetch-Site` checks, and `HttpOnly; SameSite=Strict` session cookies; GitHub tokens are passed only via `stdin` (`curl --config -`) or host-scoped `GIT_CONFIG_*` environment variables (never in `argv` or shell history) and only to validated `https://github.com/` URLs.
 2. **Instant Local Staging (Zero Blocking):**
@@ -59,6 +61,9 @@ gitolorin mr --repo my-project --source feat/login --target main --title "Implem
 # 6. Inspect queue and approve everything in one batch with OS Fingerprint or PIN
 gitolorin status
 gitolorin approve --bio --all
+
+# 7. Provision read-only per-repo SSH Deploy Keys for existing repos (enables automatic fetch/pull from GitHub)
+gitolorin sync-keys --bio
 ```
 
 ---

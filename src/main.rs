@@ -137,6 +137,15 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Provision read-only GitHub SSH Deploy Keys for existing synced repositories (enables automatic fetch/pull)
+    SyncKeys {
+        /// Specific repository name (defaults to all github_synced repositories)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Unlock Admin Vault with OS biometrics instead of prompting for PIN
+        #[arg(long)]
+        bio: bool,
+    },
 }
 
 fn read_secret_prompt(prompt: &str, allow_empty: bool) -> Result<String> {
@@ -682,6 +691,61 @@ async fn main() -> Result<()> {
             }
             drop(secret);
             println!("🔒 Lote completado y llave Admin borrada de la RAM (ZeroizeOnDrop).");
+        }
+        Commands::SyncKeys { repo, bio } => {
+            let secret = if bio {
+                vault.unseal_with_os_biometrics("gitOlorin: Generar Deploy Keys de solo lectura")?
+            } else {
+                let pin = read_secret_prompt("PIN de bóveda: ", false)?;
+                let res = vault.unseal_with_pin(&pin);
+                drop(pin);
+                res?
+            };
+
+            let db = store.snapshot();
+            let targets: Vec<_> = db
+                .repos
+                .values()
+                .filter(|r| {
+                    r.github_synced
+                        && repo.as_ref().map(|n| r.name == *n).unwrap_or(true)
+                })
+                .collect();
+
+            if targets.is_empty() {
+                println!("No hay repositorios sincronizados con GitHub para los que aprovisionar Deploy Keys.");
+                drop(secret);
+                return Ok(());
+            }
+
+            println!(
+                "🔑 Aprovisionando Deploy Keys de solo lectura para {} repositorio(s)...",
+                targets.len()
+            );
+            for r in &targets {
+                let owner = crate::github::extract_github_owner_repo(
+                    r.github_url.as_deref().unwrap_or(""),
+                )
+                .ok()
+                .map(|(o, _)| o)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !r.owner.trim().is_empty() {
+                        r.owner.clone()
+                    } else {
+                        secret.github_username.clone()
+                    }
+                });
+                match crate::github::ensure_readonly_deploy_key(&base_dir, &secret, &owner, &r.name) {
+                    Ok(kp) => println!("✅ {}: {}", r.name, kp.display()),
+                    Err(e) => println!("⚠️ {}: {}", r.name, e),
+                }
+            }
+
+            drop(db);
+            // Zeroize the Admin PAT from RAM immediately after provisioning
+            drop(secret);
+            println!("🔒 Bóveda Admin cerrada en RAM (ZeroizeOnDrop).");
         }
     }
 

@@ -260,15 +260,24 @@ async fn serve_icon_512() -> impl IntoResponse {
 }
 
 async fn serve_css() -> impl IntoResponse {
-    ([(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS)
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        STYLES_CSS,
+    )
 }
 
 async fn serve_js() -> impl IntoResponse {
     (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         APP_JS,
     )
 }
@@ -356,6 +365,80 @@ async fn git_info_refs(
     let bare_path = state.store.staging_dir.join(format!("{}.git", repo_name));
     if !bare_path.is_dir() {
         return (StatusCode::NOT_FOUND, "Bare staging repo not found").into_response();
+    }
+
+    // Automatic upstream sync on `git fetch` / `git pull` (upload-pack):
+    // pull newer commits from GitHub into the local bare staging repo BEFORE advertising refs,
+    // so agents always see (and can fast-forward from) the latest upstream state.
+    // Best-effort: if the sync fails (offline, no credentials) we still advertise local refs.
+    if service == "upload-pack" {
+        if let Some(managed) = state.store.get_repo(&repo_name) {
+            if managed.github_synced {
+                let owner = managed
+                    .github_url
+                    .as_deref()
+                    .and_then(|u| crate::github::extract_github_owner_repo(u).ok().map(|(o, _)| o))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if !managed.owner.trim().is_empty() {
+                            managed.owner.clone()
+                        } else {
+                            state.vault.load_worker_config().github_username
+                        }
+                    });
+                if !owner.trim().is_empty() {
+                    let worker_tok = state.get_worker_token();
+                    let bare_path_sync = bare_path.clone();
+                    let base_dir = state.base_dir.clone();
+                    let repo_name_sync = repo_name.clone();
+                    let is_private = managed.private;
+                    let sync_res = tokio::task::spawn_blocking(move || {
+                        crate::github::sync_bare_repo_from_github(
+                            &bare_path_sync,
+                            &base_dir,
+                            &owner,
+                            &repo_name_sync,
+                            is_private,
+                            worker_tok.as_ref().map(|s| s.as_str()),
+                        )
+                    })
+                    .await;
+                    match sync_res {
+                        Ok(Ok(true)) => state.store.add_audit(
+                            &repo_name,
+                            "agent",
+                            "auto_fetch_github",
+                            true,
+                            "Fetch automático desde GitHub aplicado al staging local antes de anunciar refs.",
+                        ),
+                        Ok(Ok(false)) => state.store.add_audit(
+                            &repo_name,
+                            "agent",
+                            "auto_fetch_github",
+                            false,
+                            "Fetch automático omitido (sin Deploy Key, Worker Token ni acceso público al repositorio).",
+                        ),
+                        Ok(Err(e)) => state.store.add_audit(
+                            &repo_name,
+                            "agent",
+                            "auto_fetch_github",
+                            false,
+                            &format!(
+                                "Fetch automático desde GitHub falló (se anunciarán refs del staging local): {}",
+                                e
+                            ),
+                        ),
+                        Err(e) => state.store.add_audit(
+                            &repo_name,
+                            "agent",
+                            "auto_fetch_github",
+                            false,
+                            &format!("Fetch automático desde GitHub falló (tarea bloqueante): {}", e),
+                        ),
+                    }
+                }
+            }
+        }
     }
 
     let out = match Command::new("git")

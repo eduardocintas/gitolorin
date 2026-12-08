@@ -203,9 +203,9 @@
               <small>Solo se desencripta en RAM por 2 segundos cuando pones tu Huella o PIN.</small>
             </div>
             <div class="form-group">
-              <label>Credencial 2 (Baja - Opcional): Worker Token (Solo push a ramas <code>feat/*</code>)</label>
+              <label>Credencial 2 (Baja - Opcional): Worker Token (fetch/pull + push a ramas <code>feat/*</code>)</label>
               <input type="password" id="inp-worker-pat" placeholder="Token limitado (el proxy bloquea main, force-push y delete)" />
-              <small>Se guarda cifrado dentro de la bóveda y solo vive en RAM mientras el daemon está activo (nunca en texto plano en disco).</small>
+              <small>Se guarda cifrado dentro de la bóveda y solo vive en RAM mientras el daemon está activo (nunca en texto plano en disco). El <code>fetch/pull</code> también funciona automáticamente con Deploy Keys de solo lectura por repositorio (~/.gitolorin/keys/).</small>
             </div>
             <div class="form-row">
               <div class="form-group">
@@ -283,17 +283,21 @@
       <p id="unlock-modal-desc" class="muted">
         Desbloquea temporalmente la bóveda en RAM para ejecutar las operaciones aprobadas (crear repositorios pendientes en GitHub y fusionar MRs a <code>main</code>).
       </p>
-      <div class="unlock-methods">
-        <button class="btn btn-accent full-w" onclick="submitBatchApproval('os_bio')">
-          🔐 Usar Huella del Sistema (fprintd / Polkit / TouchID / WinHello)
-        </button>
-        <div class="divider"><span>o desbloquear con PIN de Bóveda</span></div>
-        <div class="form-group">
-          <input type="password" id="inp-batch-pin" placeholder="Ingresa tu PIN de bóveda..." />
+      <div id="unlock-methods" class="unlock-methods" style="display:flex;flex-direction:column;">
+        <div id="unlock-method-bio" style="order:1;">
+          <button id="btn-unlock-bio" class="btn btn-accent full-w" onclick="submitBatchApproval('os_bio')">
+            🔐 Usar Huella del Sistema (fprintd / Polkit / TouchID / WinHello)
+          </button>
         </div>
-        <button class="btn btn-primary full-w" onclick="submitBatchApproval('pin')">
-          🔓 Desbloquear con PIN y Ejecutar Lote
-        </button>
+        <div id="unlock-method-divider" class="divider" style="order:2;"><span id="unlock-divider-text">o desbloquear con PIN de Bóveda</span></div>
+        <div id="unlock-method-pin" style="order:3;">
+          <div class="form-group">
+            <input type="password" id="inp-batch-pin" placeholder="Ingresa tu PIN de bóveda..." onkeydown="if(event.key==='Enter'){event.preventDefault();submitBatchApproval('pin');}" />
+          </div>
+          <button id="btn-unlock-pin" class="btn btn-primary full-w" onclick="submitBatchApproval('pin')">
+            🔓 Desbloquear con PIN y Ejecutar Lote
+          </button>
+        </div>
       </div>
       <div id="unlock-feedback" class="feedback-box hidden"></div>
     </div>

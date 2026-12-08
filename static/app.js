@@ -2,6 +2,86 @@ let globalState = null;
 let approveAllMode = false;
 let registeredWebAuthnId = null;
 let nameCheckTimer = null;
+let lastVaultStatus = null;
+
+function isDesktopAppMode() {
+  const isStandalone =
+    (window.matchMedia &&
+      (window.matchMedia("(display-mode: standalone)").matches ||
+        window.matchMedia("(display-mode: minimal-ui)").matches)) ||
+    window.navigator.standalone === true;
+  const host = (window.location.hostname || "").toLowerCase();
+  return isStandalone && host === "gitolorin.localhost";
+}
+
+function shouldPreferPin(vault) {
+  if (!isDesktopAppMode()) return true;
+  if (vault && vault.initialized && !vault.os_bio_enabled) return true;
+  return false;
+}
+
+function applyDefaultAuthMethod(vault) {
+  const preferPin = shouldPreferPin(vault);
+
+  if (preferPin) {
+    const selGhAuth = document.getElementById("sel-gh-auth");
+    if (selGhAuth && !selGhAuth.dataset.autoPinSelected) {
+      selGhAuth.value = "pin";
+      selGhAuth.dataset.autoPinSelected = "1";
+      toggleGhPinInput();
+    }
+    const selRepoUnlock = document.getElementById("sel-repo-unlock");
+    const grpRepoPin = document.getElementById("grp-repo-pin");
+    if (selRepoUnlock && !selRepoUnlock.dataset.autoPinSelected) {
+      selRepoUnlock.value = "pin";
+      selRepoUnlock.dataset.autoPinSelected = "1";
+      if (grpRepoPin) grpRepoPin.classList.remove("hidden");
+    }
+    const selVaultReauth = document.getElementById("sel-vault-reauth");
+    if (selVaultReauth && !selVaultReauth.dataset.autoPinSelected) {
+      selVaultReauth.value = "pin";
+      selVaultReauth.dataset.autoPinSelected = "1";
+      toggleVaultReauthPinInput();
+    }
+  }
+
+  const mPin = document.getElementById("unlock-method-pin");
+  const mDiv = document.getElementById("unlock-method-divider");
+  const mBio = document.getElementById("unlock-method-bio");
+  const divText = document.getElementById("unlock-divider-text");
+  const btnPin = document.getElementById("btn-unlock-pin");
+  const btnBio = document.getElementById("btn-unlock-bio");
+
+  if (mPin && mDiv && mBio) {
+    if (preferPin) {
+      mPin.style.order = "1";
+      mDiv.style.order = "2";
+      mBio.style.order = "3";
+      if (divText) divText.textContent = "o usar Huella / Biometría del Sistema";
+      if (btnPin) {
+        btnPin.classList.remove("btn-primary");
+        btnPin.classList.add("btn-accent");
+      }
+      if (btnBio) {
+        btnBio.classList.remove("btn-accent");
+        btnBio.classList.add("btn-secondary");
+      }
+    } else {
+      mBio.style.order = "1";
+      mDiv.style.order = "2";
+      mPin.style.order = "3";
+      if (divText) divText.textContent = "o desbloquear con PIN de Bóveda";
+      if (btnBio) {
+        btnBio.classList.remove("btn-secondary");
+        btnBio.classList.add("btn-accent");
+      }
+      if (btnPin) {
+        btnPin.classList.remove("btn-accent");
+        btnPin.classList.add("btn-primary");
+      }
+    }
+  }
+}
 
 async function apiFetch(url, options = {}) {
   const opts = { ...options, credentials: "same-origin" };
@@ -37,6 +117,7 @@ document.addEventListener("DOMContentLoaded", () => {
       inpPath.dataset.touched = "1";
     });
   }
+  applyDefaultAuthMethod(null);
   refreshStatus();
   setInterval(refreshStatus, 5000);
 });
@@ -227,6 +308,7 @@ function toggleVaultReauthPinInput() {
 
 function renderVaultStatus(vault, vcs, autostartEnabled) {
   if (!vault) return;
+  lastVaultStatus = vault;
   const ghUserInp = document.getElementById("inp-gh-user");
   if (ghUserInp && !ghUserInp.value && vault.github_username) {
     ghUserInp.value = vault.github_username;
@@ -237,26 +319,9 @@ function renderVaultStatus(vault, vcs, autostartEnabled) {
     grpReauth.classList.toggle("hidden", !vault.initialized);
   }
 
+  applyDefaultAuthMethod(vault);
+
   if (vault.initialized && !vault.os_bio_enabled) {
-    const selGhAuth = document.getElementById("sel-gh-auth");
-    if (selGhAuth && !selGhAuth.dataset.autoPinSelected) {
-      selGhAuth.value = "pin";
-      selGhAuth.dataset.autoPinSelected = "1";
-      toggleGhPinInput();
-    }
-    const selRepoUnlock = document.getElementById("sel-repo-unlock");
-    const grpRepoPin = document.getElementById("grp-repo-pin");
-    if (selRepoUnlock && !selRepoUnlock.dataset.autoPinSelected) {
-      selRepoUnlock.value = "pin";
-      selRepoUnlock.dataset.autoPinSelected = "1";
-      if (grpRepoPin) grpRepoPin.classList.remove("hidden");
-    }
-    const selVaultReauth = document.getElementById("sel-vault-reauth");
-    if (selVaultReauth && !selVaultReauth.dataset.autoPinSelected) {
-      selVaultReauth.value = "pin";
-      selVaultReauth.dataset.autoPinSelected = "1";
-      toggleVaultReauthPinInput();
-    }
     const chkOsBio = document.getElementById("chk-os-bio");
     if (chkOsBio && !chkOsBio.dataset.autoSynced) {
       chkOsBio.checked = false;
@@ -359,7 +424,7 @@ async function handleVaultSetup(e) {
   if (globalState && globalState.vault && globalState.vault.initialized) {
     const selReauth = document.getElementById("sel-vault-reauth");
     const curPin = document.getElementById("inp-vault-current-pin");
-    payload.reauth_method = selReauth ? selReauth.value : "os_bio";
+    payload.reauth_method = selReauth ? selReauth.value : (shouldPreferPin(lastVaultStatus) ? "pin" : "os_bio");
     payload.current_pin = curPin && curPin.value ? curPin.value : null;
   }
 
@@ -449,8 +514,12 @@ function closeDiffModal() {
 
 function openUnlockModal(allPending) {
   approveAllMode = allPending;
+  applyDefaultAuthMethod(lastVaultStatus);
   document.getElementById("unlock-feedback").classList.add("hidden");
   document.getElementById("modal-unlock").classList.remove("hidden");
+  if (shouldPreferPin(lastVaultStatus)) {
+    setTimeout(() => document.getElementById("inp-batch-pin")?.focus(), 0);
+  }
 }
 
 function closeUnlockModal() {

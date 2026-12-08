@@ -404,6 +404,32 @@ pub async fn initialize_managed_repository(
             &secret.admin_pat,
             "main",
         )?;
+        // Best-effort: provision a per-repo read-only SSH Deploy Key so the proxy can
+        // automatically `git fetch` upstream from GitHub. Never aborts repo creation.
+        let dk_base_dir = store.staging_dir.parent().unwrap_or(&store.staging_dir);
+        match ensure_readonly_deploy_key(dk_base_dir, secret, &secret.github_username, clean_name) {
+            Ok(kp) => store.add_audit(
+                clean_name,
+                "human-admin",
+                "deploy_key_provisioned",
+                true,
+                &format!(
+                    "Deploy Key de solo lectura '{}' lista ({}): fetch/pull automático desde GitHub habilitado.",
+                    clean_name,
+                    kp.display()
+                ),
+            ),
+            Err(e) => store.add_audit(
+                clean_name,
+                "human-admin",
+                "deploy_key_provisioned",
+                false,
+                &format!(
+                    "⚠️ Deploy Key de solo lectura no aprovisionada (fetch automático desde GitHub se omitirá; usa `gitolorin sync-keys` más tarde): {}",
+                    e
+                ),
+            ),
+        }
         github_synced = true;
         github_url = Some(gh_url.clone());
         mode = "github_live".to_string();
@@ -629,6 +655,240 @@ pub fn sync_bare_branch_to_github(
     Ok(())
 }
 
+/// Extracts `(owner, repo)` from a validated `https://github.com/<owner>/<repo>[.git]` URL.
+pub fn extract_github_owner_repo(url: &str) -> Result<(String, String)> {
+    validate_github_https_url(url)?;
+    let rest = url.trim().strip_prefix("https://github.com/").unwrap_or("");
+    let mut it = rest.splitn(2, '/');
+    let owner = it.next().unwrap_or("");
+    let repo_part = it.next().unwrap_or("");
+    let repo_stripped = repo_part.strip_suffix(".git").unwrap_or(repo_part);
+    let clean_repo = validate_repo_name(repo_stripped)?;
+    Ok((owner.to_string(), clean_repo))
+}
+
+/// Canonical per-repository SSH Deploy Key private path: `<base_dir>/keys/<repo>.ed25519`
+pub fn deploy_key_path(base_dir: &Path, repo_name: &str) -> Result<PathBuf> {
+    let clean = validate_repo_name(repo_name)?;
+    Ok(base_dir.join("keys").join(format!("{}.ed25519", clean)))
+}
+
+/// Generates (or reuses) an ed25519 SSH keypair for a repository and returns the public key line.
+/// The private key file is created with `0600` permissions inside a `0700` directory.
+pub fn generate_ed25519_keypair(key_path: &Path, comment: &str) -> Result<String> {
+    let parent = key_path
+        .parent()
+        .ok_or_else(|| anyhow!("Ruta de clave inválida: sin directorio padre."))?;
+    if !parent.is_dir() {
+        fs::create_dir_all(parent)?;
+    }
+    crate::vault::set_dir_0700(parent);
+
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+
+    if !key_path.is_file() || !pub_path.is_file() {
+        // Remove any stale half-pair before regenerating atomically
+        if key_path.exists() {
+            let _ = fs::remove_file(key_path);
+        }
+        if pub_path.exists() {
+            let _ = fs::remove_file(&pub_path);
+        }
+        let out = Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", comment, "-f"])
+            .arg(key_path)
+            .output()
+            .context("Ejecutando ssh-keygen para generar Deploy Key")?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "ssh-keygen falló al generar la Deploy Key: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(fs::read_to_string(&pub_path)?.trim().to_string())
+}
+
+/// Ensures a per-repository read-only SSH Deploy Key exists locally and (when a real Admin PAT is
+/// available) is registered on GitHub with `read_only: true`. Idempotent: an already-registered
+/// key ("Key is already in use") is treated as success. In demo/local mode only the local
+/// keypair is generated without hitting the GitHub API.
+pub fn ensure_readonly_deploy_key(
+    base_dir: &Path,
+    secret: &AdminSecret,
+    owner: &str,
+    repo_name: &str,
+) -> Result<PathBuf> {
+    let clean_repo = validate_repo_name(repo_name)?;
+    validate_github_https_url(&format!("https://github.com/{}/{}.git", owner, clean_repo))?;
+
+    let key_path = deploy_key_path(base_dir, &clean_repo)?;
+    let pub_key = generate_ed25519_keypair(&key_path, &format!("gitolorin-ro-{}", clean_repo))?;
+
+    let pat = secret.admin_pat.trim();
+    if pat.is_empty() || pat.starts_with("demo_") || pat == "local_only" {
+        return Ok(key_path);
+    }
+
+    let body = serde_json::json!({
+        "title": format!("gitolorin-ro-{}", clean_repo),
+        "key": pub_key,
+        "read_only": true
+    })
+    .to_string();
+
+    let resp_bytes = run_github_api_curl(
+        "POST",
+        &format!("https://api.github.com/repos/{}/{}/keys", owner, clean_repo),
+        &secret.admin_pat,
+        Some(&body),
+    )?;
+
+    let v: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap_or_default();
+    if v.get("id").is_some() {
+        return Ok(key_path);
+    }
+
+    // Idempotent: GitHub returns 422 "Key is already in use" when the same key is already registered
+    let mut combined = String::new();
+    if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+        combined.push_str(msg);
+    }
+    if let Some(errors) = v.get("errors").and_then(|e| e.as_array()) {
+        for err in errors {
+            combined.push(' ');
+            combined.push_str(&err.to_string());
+        }
+    }
+    if combined.to_lowercase().contains("key is already in use") {
+        return Ok(key_path);
+    }
+
+    Err(anyhow!(
+        "GitHub API rechazó registrar Deploy Key: {}",
+        redact_secret(&String::from_utf8_lossy(&resp_bytes), &secret.admin_pat)
+    ))
+}
+
+/// Builds a hardened `GIT_SSH_COMMAND` string pinned to a specific Deploy Key path.
+pub fn build_deploy_key_ssh_command(key_path: &Path) -> Result<String> {
+    let norm = key_path.to_string_lossy().replace('\\', "/");
+    for bad in ['"', '\'', '\n', '\r', '\0', '`', '$'] {
+        if norm.contains(bad) {
+            return Err(anyhow!(
+                "Ruta de clave SSH contiene caracteres no permitidos para GIT_SSH_COMMAND."
+            ));
+        }
+    }
+    Ok(format!(
+        "ssh -i \"{}\" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10",
+        norm
+    ))
+}
+
+/// Fetches branches from a remote into a bare staging repository using the safe refspec
+/// `refs/heads/*:refs/heads/*` (no `--prune`, no force `+` prefix): clean fast-forward updates
+/// succeed, new remote branches are fetched, local-only branches are preserved, diverged local
+/// branches are never clobbered, and `refs/olorin/*` parked refs are untouched.
+pub fn fetch_bare_repo_from_remote(
+    bare_repo_path: &Path,
+    remote_url: &str,
+    ssh_command: Option<&str>,
+    https_token: Option<&str>,
+) -> Result<()> {
+    let out = if let Some(tok) = https_token {
+        run_git_with_github_auth(
+            Some(bare_repo_path),
+            None,
+            &["fetch", "--no-tags", "--", remote_url, "refs/heads/*:refs/heads/*"],
+            tok,
+        )?
+    } else {
+        let mut cmd = Command::new("git");
+        cmd.arg("--git-dir")
+            .arg(bare_repo_path)
+            .args(["fetch", "--no-tags", "--", remote_url, "refs/heads/*:refs/heads/*"])
+            .env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(ssh_cmd) = ssh_command {
+            cmd.env("GIT_SSH_COMMAND", ssh_cmd);
+        }
+        cmd.output()
+            .context("Ejecutando git fetch desde el remoto")?
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lower = stderr.to_lowercase();
+        // A partial non-fast-forward rejection means some local branches diverged: git exits
+        // non-zero but already updated the fast-forwardable refs. That's acceptable.
+        let partial_non_ff = lower.contains("[rejected]")
+            && !lower.contains("fatal:")
+            && !lower.contains("authentication failed")
+            && !lower.contains("permission denied")
+            && !lower.contains("could not read from remote");
+        if partial_non_ff {
+            return Ok(());
+        }
+        let msg = match https_token {
+            Some(tok) => redact_secret(stderr.trim(), tok),
+            None => stderr.trim().to_string(),
+        };
+        return Err(anyhow!("Error en git fetch desde el remoto: {}", msg));
+    }
+    Ok(())
+}
+
+/// Best-effort upstream sync of a bare staging repository before advertising refs:
+/// 1. Per-repo read-only Deploy Key (private repos included).
+/// 2. Worker Token over HTTPS (reads work on public & private repos the token can access).
+/// 3. Anonymous HTTPS fetch for public repositories.
+/// Returns `true` when a sync was attempted, `false` when no credentials/public access apply.
+pub fn sync_bare_repo_from_github(
+    bare_repo_path: &Path,
+    base_dir: &Path,
+    owner: &str,
+    repo_name: &str,
+    private: bool,
+    worker_token: Option<&str>,
+) -> Result<bool> {
+    let clean_repo = validate_repo_name(repo_name)?;
+    let https_url = format!("https://github.com/{}/{}.git", owner, clean_repo);
+    validate_github_https_url(&https_url)?;
+
+    // Priority 1: per-repo read-only Deploy Key
+    let key_path = deploy_key_path(base_dir, &clean_repo)?;
+    if key_path.is_file() {
+        let ssh_url = format!("git@github.com:{}/{}.git", owner, clean_repo);
+        let ssh_cmd = build_deploy_key_ssh_command(&key_path)?;
+        fetch_bare_repo_from_remote(bare_repo_path, &ssh_url, Some(&ssh_cmd), None)?;
+        return Ok(true);
+    }
+
+    // Priority 2: Worker Token over HTTPS
+    if let Some(tok) = worker_token {
+        let t = tok.trim();
+        if !t.is_empty() && !t.starts_with("demo_") && t != "local_only" {
+            fetch_bare_repo_from_remote(bare_repo_path, &https_url, None, Some(tok))?;
+            return Ok(true);
+        }
+    }
+
+    // Priority 3: anonymous HTTPS fetch (public repos only)
+    if !private {
+        fetch_bare_repo_from_remote(bare_repo_path, &https_url, None, None)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 pub fn cleanup_parked_ref(bare_path: &Path, ref_name: &str) {
     if bare_path.is_dir()
         && (ref_name.starts_with("refs/olorin/")
@@ -679,6 +939,31 @@ pub async fn execute_approved_queue_item(
                 }
             }
             store.mark_repo_synced(&item.repo_name, gh_url.clone())?;
+            // Best-effort: provision a per-repo read-only SSH Deploy Key for automatic upstream fetch
+            let dk_base_dir = store.staging_dir.parent().unwrap_or(&store.staging_dir);
+            match ensure_readonly_deploy_key(dk_base_dir, secret, &secret.github_username, &item.repo_name) {
+                Ok(kp) => store.add_audit(
+                    &item.repo_name,
+                    "human-biometric",
+                    "deploy_key_provisioned",
+                    true,
+                    &format!(
+                        "Deploy Key de solo lectura '{}' lista ({}): fetch/pull automático desde GitHub habilitado.",
+                        item.repo_name,
+                        kp.display()
+                    ),
+                ),
+                Err(e) => store.add_audit(
+                    &item.repo_name,
+                    "human-biometric",
+                    "deploy_key_provisioned",
+                    false,
+                    &format!(
+                        "⚠️ Deploy Key de solo lectura no aprovisionada (fetch automático desde GitHub se omitirá; usa `gitolorin sync-keys` más tarde): {}",
+                        e
+                    ),
+                ),
+            }
             store.set_item_status(item.id, QueueItemStatus::Executed, None)?;
             if item.kind == QueueItemKind::ProtectedBranchPush {
                 cleanup_parked_ref(&bare_path, &item.source_branch);
@@ -1088,11 +1373,15 @@ pub async fn clone_github_repo(
         }
     }
 
+    let effective_owner = extract_github_owner_repo(clone_url)
+        .map(|(o, _)| o)
+        .unwrap_or_else(|_| secret.github_username.clone());
+
     let managed = ManagedRepo {
         name: clean_name.to_string(),
         display_name: String::new(),
         template_id: String::new(),
-        owner: secret.github_username.clone(),
+        owner: effective_owner.clone(),
         local_workspace_path: workspace_dir.to_string_lossy().to_string(),
         bare_staging_path: bare_path.to_string_lossy().to_string(),
         github_synced: true,
@@ -1104,6 +1393,32 @@ pub async fn clone_github_repo(
     };
 
     store.upsert_repo(managed.clone())?;
+
+    // Best-effort: provision a per-repo read-only SSH Deploy Key for automatic upstream fetch
+    let dk_base_dir = store.staging_dir.parent().unwrap_or(&store.staging_dir);
+    match ensure_readonly_deploy_key(dk_base_dir, secret, &effective_owner, clean_name) {
+        Ok(kp) => store.add_audit(
+            clean_name,
+            "human-owner",
+            "deploy_key_provisioned",
+            true,
+            &format!(
+                "Deploy Key de solo lectura '{}' lista ({}): fetch/pull automático desde GitHub habilitado.",
+                clean_name,
+                kp.display()
+            ),
+        ),
+        Err(e) => store.add_audit(
+            clean_name,
+            "human-owner",
+            "deploy_key_provisioned",
+            false,
+            &format!(
+                "⚠️ Deploy Key de solo lectura no aprovisionada (fetch automático desde GitHub se omitirá; usa `gitolorin sync-keys` más tarde): {}",
+                e
+            ),
+        ),
+    }
     store.add_audit(
         clean_name,
         "human-owner",
@@ -1163,5 +1478,160 @@ mod tests {
         assert!(!cleaned.contains(tok));
         assert!(!cleaned.contains(&b64));
         assert!(cleaned.contains("[REDACTED]"));
+    }
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "gitolorin_gh_test_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    fn run_git(args: &[&str], cwd: Option<&Path>) -> String {
+        let mut cmd = Command::new("git");
+        cmd.args(args);
+        if let Some(c) = cwd {
+            cmd.current_dir(c);
+        }
+        cmd.env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@test.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@test.local")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} falló: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn test_extract_github_owner_repo() {
+        assert_eq!(
+            extract_github_owner_repo("https://github.com/octocat/hello-world.git").unwrap(),
+            ("octocat".to_string(), "hello-world".to_string())
+        );
+        assert_eq!(
+            extract_github_owner_repo("https://github.com/octocat/my_repo.1").unwrap(),
+            ("octocat".to_string(), "my_repo.1".to_string())
+        );
+        // Invalid / hostile URLs must be rejected
+        assert!(extract_github_owner_repo("https://evil.com/octocat/repo.git").is_err());
+        assert!(extract_github_owner_repo("https://github.com/octocat").is_err());
+        assert!(extract_github_owner_repo("git@github.com:octocat/repo.git").is_err());
+    }
+
+    #[test]
+    fn test_build_deploy_key_ssh_command() {
+        let p = PathBuf::from("/home/dev/.gitolorin/keys/my-repo.ed25519");
+        let cmd = build_deploy_key_ssh_command(&p).unwrap();
+        assert!(cmd.starts_with("ssh -i \""));
+        assert!(cmd.contains("/home/dev/.gitolorin/keys/my-repo.ed25519"));
+        assert!(cmd.contains("IdentitiesOnly=yes"));
+        assert!(cmd.contains("BatchMode=yes"));
+        assert!(cmd.contains("StrictHostKeyChecking=accept-new"));
+        assert!(cmd.contains("ConnectTimeout=10"));
+
+        // Paths with shell-hostile characters must be rejected
+        assert!(build_deploy_key_ssh_command(Path::new("/tmp/evil\"repo.ed25519")).is_err());
+        assert!(build_deploy_key_ssh_command(Path::new("/tmp/evil`cmd.ed25519")).is_err());
+        assert!(build_deploy_key_ssh_command(Path::new("/tmp/evil$var.ed25519")).is_err());
+        assert!(build_deploy_key_ssh_command(Path::new("/tmp/evil\nnewline.ed25519")).is_err());
+    }
+
+    #[test]
+    fn test_generate_ed25519_keypair() {
+        let base = temp_test_dir("keygen");
+        let key_path = base.join("keys").join("testrepo.ed25519");
+        let pub_key = generate_ed25519_keypair(&key_path, "gitolorin-ro-testrepo").unwrap();
+        assert!(pub_key.starts_with("ssh-ed25519 "));
+        assert!(key_path.is_file());
+        assert!(PathBuf::from(format!("{}.pub", key_path.display())).is_file());
+
+        // Second call must reuse the existing pair (idempotent)
+        let pub_key2 = generate_ed25519_keypair(&key_path, "gitolorin-ro-testrepo").unwrap();
+        assert_eq!(pub_key, pub_key2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let dir_mode = fs::metadata(base.join("keys")).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fetch_bare_repo_from_remote_updates_main_preserves_local_and_parked() {
+        let base = temp_test_dir("fetch");
+        fs::create_dir_all(&base).unwrap();
+        let upstream = base.join("upstream.git");
+        let staging = base.join("staging.git");
+        let work = base.join("work");
+
+        let up_s = upstream.to_string_lossy().to_string();
+        let st_s = staging.to_string_lossy().to_string();
+        let w_s = work.to_string_lossy().to_string();
+
+        run_git(&["init", "--bare", "-b", "main", &up_s], None);
+        run_git(&["init", "--bare", "-b", "main", &st_s], None);
+        run_git(&["init", "-b", "main", &w_s], None);
+
+        // Commit 1 and push to both bare repos
+        fs::write(work.join("file.txt"), "v1").unwrap();
+        run_git(&["add", "-A"], Some(&work));
+        run_git(&["commit", "-m", "commit1"], Some(&work));
+        run_git(&["push", &up_s, "HEAD:refs/heads/main"], Some(&work));
+        run_git(&["push", &st_s, "HEAD:refs/heads/main"], Some(&work));
+        let sha1 = run_git(&["rev-parse", "HEAD"], Some(&work));
+
+        // Local-only branch + parked ref inside staging (must survive the fetch)
+        run_git(
+            &["--git-dir", &st_s, "update-ref", "refs/heads/feat/local-wip", &sha1],
+            None,
+        );
+        run_git(
+            &["--git-dir", &st_s, "update-ref", "refs/olorin/parked-abc1234", &sha1],
+            None,
+        );
+
+        // Commit 2 on upstream main
+        fs::write(work.join("file.txt"), "v2").unwrap();
+        run_git(&["add", "-A"], Some(&work));
+        run_git(&["commit", "-m", "commit2"], Some(&work));
+        run_git(&["push", &up_s, "HEAD:refs/heads/main"], Some(&work));
+        let sha2 = run_git(&["rev-parse", "HEAD"], Some(&work));
+
+        // Fetch upstream into staging using a local remote URL (no SSH/HTTPS involved)
+        fetch_bare_repo_from_remote(&staging, &up_s, None, None).unwrap();
+
+        // main must be fast-forwarded to commit 2
+        let st_main = run_git(&["--git-dir", &st_s, "rev-parse", "refs/heads/main"], None);
+        assert_eq!(st_main, sha2);
+
+        // Local-only feature branch and parked refs remain intact
+        let local_wip =
+            run_git(&["--git-dir", &st_s, "rev-parse", "refs/heads/feat/local-wip"], None);
+        assert_eq!(local_wip, sha1);
+        let parked = run_git(
+            &["--git-dir", &st_s, "rev-parse", "refs/olorin/parked-abc1234"],
+            None,
+        );
+        assert_eq!(parked, sha1);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
